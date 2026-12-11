@@ -18,8 +18,12 @@ type RecordValue = {
   suppressed?: string;
 };
 const collection = 'runtime-subagent-results';
+const baseRetryDelayMs = 5_000;
+const maxRetryDelayMs = 60_000;
 const contextKey = (context: RequestContext) =>
   JSON.stringify([dataScopeKey(context.scope), context.principalId, context.delegationRef ?? null]);
+const queueKey = (context: RequestContext) =>
+  JSON.stringify([dataScopeKey(context.scope), context.principalId]);
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 
 /** 读写共用宿主身份分区，保持已有结果文件路径不变。 */
@@ -30,7 +34,8 @@ export function subagentResultDirectory(directory: string, context: RequestConte
 /** Receipts outlive the parent Run; the existing conversation queue owns execution and dedup. */
 export function createSubagentResults(options: {
   storage: SqliteStorageHandle;
-  runtimes: Pick<ConfiguredRuntimeHost, 'readSubagentResult'>;
+  runtimes: Pick<ConfiguredRuntimeHost, 'readSubagentResult'> &
+    Partial<Pick<ConfiguredRuntimeHost, 'historyRoute'>>;
   conversations: ConversationService;
   directory: string;
   modelUsage?: Pick<import('@hh/model-usage').ModelUsageService, 'record'>;
@@ -38,10 +43,11 @@ export function createSubagentResults(options: {
 }) {
   const contexts = new Map<string, RequestContext>();
   const draining = new Map<string, Promise<void>>();
+  const retries = new Map<string, { activityId: string; attempts: number; nextRetryAt: number }>();
   let closed = false;
   const { storage, runtimes, conversations } = options;
   async function drain(context: RequestContext) {
-    const key = contextKey(context);
+    const key = queueKey(context);
     const generation = contexts.get(key);
     const existing = draining.get(key);
     if (existing) return existing;
@@ -53,9 +59,18 @@ export function createSubagentResults(options: {
           tx.list<RecordValue>(collection, { limit: 100, ...(cursor ? { cursor } : {}) }),
         );
         for (const row of page.items) {
+          const record = row.value;
+          if (!record.pending || record.context.principalId !== context.principalId) continue;
+          const backoff = retries.get(row.id);
+          if (
+            backoff &&
+            backoff.activityId === record.activity.activityId &&
+            Date.now() < backoff.nextRetryAt
+          ) {
+            outstanding = true;
+            continue;
+          }
           try {
-            const record = row.value;
-            if (!record.pending || record.context.principalId !== context.principalId) continue;
             const origin = record.context;
             const parent = await conversations
               .get(origin, record.activity.conversationId)
@@ -63,19 +78,83 @@ export function createSubagentResults(options: {
                 if (error instanceof ApplicationError && error.code === 'not_found') return null;
                 throw error;
               });
-            if (!parent) continue;
+            if (!parent) {
+              retries.delete(row.id);
+              continue;
+            }
+            const nativeSession =
+              record.activity.nativeSession ??
+              (parent.purpose === 'history'
+                ? parent.historySession
+                  ? true
+                  : ((await runtimes.historyRoute?.(
+                      origin,
+                      record.activity.profileId,
+                      record.activity.parentThreadId,
+                    )) ?? 'native') === 'native'
+                : false);
+            let missingThread = false;
             const result =
               record.result ??
-              (await runtimes.readSubagentResult(
-                origin,
-                record.activity.profileId,
-                record.activity.childThreadId,
-              ));
+              (await runtimes
+                .readSubagentResult(
+                  origin,
+                  record.activity.profileId,
+                  record.activity.childThreadId,
+                  nativeSession
+                    ? { nativeSession: true, parentThreadId: record.activity.parentThreadId }
+                    : undefined,
+                )
+                .catch((error: unknown) => {
+                  if (error instanceof ApplicationError && error.code === 'not_found') {
+                    missingThread = true;
+                    return null;
+                  }
+                  throw error;
+                }));
+            if (missingThread) {
+              const terminalActivity =
+                record.activity.kind === 'completed' || record.activity.kind === 'interrupted';
+              let parentActive = false;
+              if (!terminalActivity && record.activity.parentRunId) {
+                const parentTurn = await conversations
+                  .getRun(origin, record.activity.parentRunId)
+                  .catch((error: unknown) => {
+                    if (error instanceof ApplicationError && error.code === 'not_found')
+                      return null;
+                    throw error;
+                  });
+                parentActive =
+                  parentTurn !== null &&
+                  (parentTurn.state === 'queued' || parentTurn.state === 'running');
+              }
+              if (!parentActive) {
+                retries.delete(row.id);
+                await storage.transaction(origin, async (tx) => {
+                  const current = await tx.get<RecordValue>(collection, row.id);
+                  if (current?.value.activity.activityId === record.activity.activityId)
+                    await tx.put(collection, {
+                      id: row.id,
+                      expectedRevision: current.revision,
+                      value: {
+                        ...current.value,
+                        pending: false,
+                        suppressed: 'result_unavailable',
+                      },
+                    });
+                });
+                continue;
+              }
+              outstanding = true;
+              continue;
+            }
             if (!result || result.status === 'unknown') {
+              retries.delete(row.id);
               outstanding = true;
               continue;
             }
             if (result.nativeId === record.lastDeliveredRunId) {
+              retries.delete(row.id);
               if (record.activity.kind === 'completed' || record.activity.kind === 'interrupted')
                 await storage.transaction(origin, async (tx) => {
                   const current = await tx.get<RecordValue>(collection, row.id);
@@ -94,7 +173,7 @@ export function createSubagentResults(options: {
             const path =
               record.resultPath ??
               join(
-                subagentResultDirectory(options.directory, context),
+                subagentResultDirectory(options.directory, origin),
                 digest(row.id + result.nativeId) + '.md',
               );
             await writePrivateTextFile(
@@ -179,8 +258,19 @@ export function createSubagentResults(options: {
                 },
               });
             });
+            retries.delete(row.id);
           } catch (error) {
             // One inaccessible child must not prevent other completed tasks from returning.
+            const attempts =
+              (backoff?.activityId === record.activity.activityId ? backoff.attempts : 0) + 1;
+            retries.set(row.id, {
+              activityId: record.activity.activityId,
+              attempts,
+              nextRetryAt:
+                attempts < 2
+                  ? 0
+                  : Date.now() + Math.min(maxRetryDelayMs, baseRetryDelayMs * 2 ** (attempts - 2)),
+            });
             outstanding = true;
             options.onError(error);
           }
@@ -203,13 +293,14 @@ export function createSubagentResults(options: {
   return {
     async observe(context: RequestContext, activity: RuntimeSubagentActivity) {
       if (closed) return;
-      contexts.set(contextKey(context), structuredClone(context));
+      contexts.set(queueKey(context), structuredClone(context));
       const id = digest(
         activity.profileId + ':' + activity.parentThreadId + ':' + activity.childThreadId,
       );
       await storage.transaction(context, async (tx) => {
         const existing = await tx.get<RecordValue>(collection, id);
         if (existing?.value.activity.activityId === activity.activityId) return;
+        retries.delete(id);
         await tx.put(collection, {
           id,
           expectedRevision: existing?.revision ?? null,
@@ -219,6 +310,9 @@ export function createSubagentResults(options: {
               ...activity,
               userRequested:
                 activity.userRequested ?? existing?.value.activity.userRequested ?? false,
+              ...(activity.nativeSession || existing?.value.activity.nativeSession
+                ? { nativeSession: true }
+                : {}),
               ...(!activity.parentRunId && existing?.value.activity.parentRunId
                 ? { parentRunId: existing.value.activity.parentRunId }
                 : {}),
@@ -234,7 +328,7 @@ export function createSubagentResults(options: {
     },
     async resume(context: RequestContext) {
       if (closed) return;
-      contexts.set(contextKey(context), structuredClone(context));
+      contexts.set(queueKey(context), structuredClone(context));
       await drain(context);
     },
     isIdle() {

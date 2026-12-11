@@ -1858,7 +1858,13 @@ export class CodexDriver implements DriverPort {
   async readSubagentResult(nativeThreadId: string): Promise<RunResult | null> {
     const rpc = await this.connected();
     // Read persisted history without resuming the child or generating a model turn.
-    await rpc.request('thread/read', { threadId: nativeThreadId, includeTurns: false });
+    try {
+      await rpc.request('thread/read', { threadId: nativeThreadId, includeTurns: false });
+    } catch (error) {
+      if (error instanceof NativeRpcError && error.reason === 'thread_not_found')
+        throw new WorkspaceError('unavailable', 'Subagent thread is unavailable');
+      throw error;
+    }
     const page = await rpc.request<{
       data: { id: string; status: string; items: { type: string; text?: string }[] }[];
     }>('thread/turns/list', {

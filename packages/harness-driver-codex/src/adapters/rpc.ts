@@ -16,7 +16,7 @@ type Message = {
 export class NativeRpcError extends Error {
   constructor(
     readonly code: number | undefined,
-    readonly reason?: 'active_writer',
+    readonly reason?: 'active_writer' | 'thread_not_found',
   ) {
     super('Native RPC rejected request');
   }
@@ -106,12 +106,24 @@ export class Rpc {
             request.threadId &&
             error.code === -32600 &&
             error.message === `thread ${request.threadId} already has an active writer`;
+          const threadNotFound =
+            !writerConflict &&
+            request.method === 'thread/read' &&
+            error.code === -32600 &&
+            typeof error.message === 'string' &&
+            /^(thread not loaded|no rollout found|invalid thread id|thread not found)\b/i.test(
+              error.message,
+            );
           request.reject(
             writerConflict && request.method === 'thread/resume'
               ? new Error('runtime_session_busy')
               : new NativeRpcError(
                   typeof error.code === 'number' ? error.code : undefined,
-                  writerConflict ? 'active_writer' : undefined,
+                  writerConflict
+                    ? 'active_writer'
+                    : threadNotFound
+                      ? 'thread_not_found'
+                      : undefined,
                 ),
           );
         } else request.resolve(message.result);

@@ -12,7 +12,7 @@ import {
   dataScopeKey,
   isRuntimeKind,
 } from '@hh/contracts';
-import { type Harness, ExtensionBridge, type HookName } from '@hh/harness-adapter';
+import { WorkspaceError, type Harness, ExtensionBridge, type HookName } from '@hh/harness-adapter';
 import type {
   RequestContext,
   ChatProfile,
@@ -368,7 +368,15 @@ export function createRuntimeHost(
         ...(profile.artifactRoot ? { artifactRoot: profile.artifactRoot } : {}),
         product: {
           ...(options.storage ? { storage: options.storage } : {}),
-          ...(options.onSubagentActivity ? { onSubagentActivity: options.onSubagentActivity } : {}),
+          ...(options.onSubagentActivity
+            ? {
+                onSubagentActivity: (activityContext, activity) =>
+                  options.onSubagentActivity!(activityContext, {
+                    ...activity,
+                    ...(nativeSession ? { nativeSession: true } : {}),
+                  }),
+              }
+            : {}),
           ...(options.onSubagentError ? { onSubagentError: options.onSubagentError } : {}),
           ...(options.computerUseAccess ? { computerUseAccess: options.computerUseAccess } : {}),
         },
@@ -1116,9 +1124,38 @@ export function createRuntimeHost(
       }
     },
     registerProfile,
-    async readSubagentResult(context, profileId, childThreadId) {
+    async readSubagentResult(context, profileId, childThreadId, readOptions) {
       const profile = authorized(context, profileId);
-      return (await connectionFor(context, profile)).harness.readSubagentResult(childThreadId);
+      const translate = async (harness: Harness) => {
+        try {
+          return await harness.readSubagentResult(childThreadId);
+        } catch (error) {
+          if (error instanceof WorkspaceError && error.code === 'unavailable')
+            throw new ApplicationError('not_found', 'Subagent thread not found');
+          throw error;
+        }
+      };
+      if (!readOptions?.nativeSession)
+        return translate((await connectionFor(context, profile)).harness);
+      const key = readOptions.parentThreadId
+        ? cachePrefix(context, profileId) + 'sidechat:' + readOptions.parentThreadId
+        : undefined;
+      const writer = key ? connections.get(key) : undefined;
+      const prepared = await writer;
+      if (prepared?.closing) await prepared.closing;
+      const connection =
+        prepared && !prepared.closing ? prepared : await historyConnection(context, profile);
+      try {
+        return await translate(connection.harness);
+      } catch (error) {
+        if (
+          connection !== prepared ||
+          (!connection.closing && (!key || connections.get(key) === writer))
+        )
+          throw error;
+        await connection.closing;
+        return translate((await historyConnection(context, profile)).harness);
+      }
     },
     list(context) {
       assertDataScope(context.scope);

@@ -119,6 +119,8 @@ export interface RuntimeSubagentActivity {
   parentRunId?: string;
   /** Derived from the parent Run trigger, never from descendant text. */
   userRequested?: boolean;
+  /** True when the parent session ran against the native history home rather than the isolated home. */
+  nativeSession?: boolean;
   parentThreadId: string;
   childThreadId: string;
   activityId: string;
@@ -240,6 +242,7 @@ export interface ConfiguredRuntimeHost extends RuntimeHost {
     context: RequestContext,
     profileId: string,
     childThreadId: string,
+    options?: { nativeSession?: boolean; parentThreadId?: string },
   ): Promise<import('@hh/harness-adapter').RunResult | null>;
   /** Register a trusted host-owned profile without restarting conversations. */
   invalidateManagedEntry(
