@@ -246,6 +246,7 @@ export interface ChannelPluginContext {
     groupId?: string,
     runSignal?: AbortSignal,
   ): Promise<void>;
+  deleteCheckpoint?(connectionId: string, groupId?: string, runSignal?: AbortSignal): Promise<void>;
 }
 /** Shared factory shape; each host supplies only the capabilities belonging to its family. */
 export interface PluginDefinition<

@@ -37,63 +37,95 @@ export interface ChannelWorkerContext {
   commit(input: unknown): Promise<unknown>;
 }
 
+export interface ChannelWorkerSchedule {
+  intervalMs: number | (() => number);
+  timing: 'from-start' | 'after-completion';
+  timeoutMs?: number;
+  input(): unknown;
+}
+
 export interface ChannelWorker {
   /** The plugin owns cadence and input; the SDK owns dispatch and recovery. */
-  start(
-    schedule: {
-      intervalMs: number;
-      timing: 'from-start' | 'after-completion';
-      input(): unknown;
-    },
-    context: ChannelSyncContext,
-  ): void;
-  /** Joins the current periodic attempt, or starts one immediately. */
-  sync(): Promise<void>;
+  start(schedule: ChannelWorkerSchedule, context: ChannelSyncContext): void;
+  /** Joins the current periodic attempt (for `groupId` or all started groups), or starts one immediately. */
+  sync(groupId?: string): Promise<void>;
   run(input: unknown, run: ChannelSyncContext): Promise<void>;
   /** Stops the execution thread. Late parent writes cannot hold recovery open. */
   terminate(): Promise<void>;
   close(): Promise<void>;
 }
 
-/** One reusable execution thread for one collector. Storage and publication stay with its owner. */
+/** One reusable execution thread for one or more collection groups. Storage and publication stay with its owner. */
 export function createChannelWorker(options: {
   url: URL;
   timeoutMs?: number;
+  maxConcurrency?: number;
   reportSyncStatus?(status: ChannelSyncStatus, kind: 'poll' | 'background'): void;
   request?(operation: string, input: unknown, run: ChannelSyncContext): Promise<unknown>;
   commit?(input: unknown, run: ChannelSyncContext): Promise<unknown>;
 }): ChannelWorker {
-  const timeoutMs = options.timeoutMs ?? Infinity;
-  if (!(timeoutMs > 0)) throw new Error('invalid_channel_worker_timeout');
+  const defaultTimeoutMs = options.timeoutMs ?? Infinity;
+  if (!(defaultTimeoutMs > 0)) throw new Error('invalid_channel_worker_timeout');
+  const maxConcurrency = options.maxConcurrency ?? Infinity;
+  if (
+    !(maxConcurrency >= 1) ||
+    (Number.isFinite(maxConcurrency) && !Number.isInteger(maxConcurrency))
+  ) {
+    throw new Error('invalid_channel_worker_concurrency');
+  }
+  const resolveIntervalMs = (interval: ChannelWorkerSchedule['intervalMs']): number => {
+    const value = typeof interval === 'function' ? interval() : interval;
+    if (!Number.isFinite(value) || value <= 0) throw new Error('invalid_channel_worker_schedule');
+    return value;
+  };
   type Run = {
     id: number;
     thread?: Worker;
     context: ChannelSyncContext;
     abort: AbortController;
     kind: 'poll' | 'background';
+    timeoutMs: number;
     status: ChannelSyncStatus;
     startedAt: number;
     lastProgressAt: number;
     cancelledAt?: number;
     accepting: boolean;
     commits: Set<Promise<unknown>>;
+    onSuccess?: ((endedAt: string) => void) | undefined;
     resolve(): void;
     reject(error: unknown): void;
     cancel(): void;
     finishing: boolean;
     error?: unknown;
   };
+  type QueuedDispatch = {
+    launch(): void;
+    cancel(error: unknown): void;
+  };
+  type GroupSchedule = {
+    groupId: string;
+    schedule: ChannelWorkerSchedule;
+    timeoutMs: number;
+    context: ChannelSyncContext;
+    poll: Promise<void> | undefined;
+    nextDueAt: number;
+    timer: ReturnType<typeof setTimeout> | undefined;
+    lastSuccessAt: string | undefined;
+    stop(): void;
+  };
   let thread: Worker | undefined;
   const active = new Map<number, Run>();
+  const pendingQueue: QueuedDispatch[] = [];
+  const schedules = new Map<string, GroupSchedule>();
   let terminating: Promise<void> | undefined;
   let sequence = 0;
   let closed = false;
-  let schedule: Parameters<ChannelWorker['start']>[0] | undefined;
-  let scheduleContext: ChannelSyncContext | undefined;
-  let poll: Promise<void> | undefined;
-  let nextDueAt = Infinity;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let lastSuccessAt: string | undefined;
+
+  function pumpQueue() {
+    while (!closed && active.size < maxConcurrency && pendingQueue.length > 0) {
+      pendingQueue.shift()!.launch();
+    }
+  }
 
   function report(run: Run, patch: Partial<ChannelSyncStatus>) {
     run.status = { ...run.status, ...patch };
@@ -116,7 +148,7 @@ export function createChannelWorker(options: {
     run.abort.abort(failure);
     const endedAt = new Date().toISOString();
     if (failure === undefined) {
-      if (run.kind === 'poll') lastSuccessAt = endedAt;
+      run.onSuccess?.(endedAt);
       report(run, { state: 'succeeded', endedAt, lastSuccessAt: endedAt });
       run.resolve();
     } else {
@@ -143,6 +175,7 @@ export function createChannelWorker(options: {
       });
       run.reject(failure);
     }
+    pumpQueue();
   }
   function finish(run: Run, error?: unknown) {
     run.error ??= error;
@@ -171,8 +204,9 @@ export function createChannelWorker(options: {
     // their aborted run signal fences checkpoint/state writes and their results are consumed.
     const exited = previous.terminate().then(() => {
       if (thread === previous) thread = undefined;
-      for (const run of runs) settle(run, error);
       terminating = undefined;
+      for (const run of runs) settle(run, error);
+      pumpQueue();
     });
     const recoveryStartedAt = Math.min(
       performance.now(),
@@ -269,63 +303,133 @@ export function createChannelWorker(options: {
     input: () => unknown,
     context: ChannelSyncContext,
     kind: Run['kind'],
+    runTimeoutMs = defaultTimeoutMs,
+    getLastSuccessAt?: () => string | undefined,
+    onStarted?: (startedAt: number) => void,
+    onSuccess?: (endedAt: string) => void,
   ): Promise<void> {
     if (closed) return Promise.reject(new ChannelError('not_connected'));
     if (context.signal.aborted) return Promise.reject(context.signal.reason);
     return new Promise<void>((resolve, reject) => {
-      const now = performance.now();
-      const run: Run = {
-        id: ++sequence,
-        context,
-        kind,
-        abort: new AbortController(),
-        accepting: true,
-        commits: new Set(),
-        resolve,
-        reject,
-        finishing: false,
-        startedAt: now,
-        lastProgressAt: now,
-        status: {
-          groupId: context.groupId,
-          runId: randomUUID(),
-          state: 'running',
-          phase: 'starting',
-          startedAt: new Date().toISOString(),
-          lastProgressAt: new Date().toISOString(),
-          ...(kind === 'poll' && lastSuccessAt ? { lastSuccessAt } : {}),
+      const launch = () => {
+        if (closed) {
+          reject(new ChannelError('not_connected'));
+          return;
+        }
+        if (context.signal.aborted) {
+          reject(context.signal.reason ?? new Error('channel_collection_cancelled'));
+          return;
+        }
+        const now = performance.now();
+        onStarted?.(now);
+        const previousSuccess = kind === 'poll' ? getLastSuccessAt?.() : undefined;
+        const run: Run = {
+          id: ++sequence,
+          context,
+          kind,
+          timeoutMs: runTimeoutMs,
+          abort: new AbortController(),
+          accepting: true,
+          commits: new Set(),
+          onSuccess,
+          resolve,
+          reject,
+          finishing: false,
+          startedAt: now,
+          lastProgressAt: now,
+          status: {
+            groupId: context.groupId,
+            runId: randomUUID(),
+            state: 'running',
+            phase: 'starting',
+            startedAt: new Date().toISOString(),
+            lastProgressAt: new Date().toISOString(),
+            ...(previousSuccess ? { lastSuccessAt: previousSuccess } : {}),
+          },
+          cancel() {
+            run.accepting = false;
+            run.cancelledAt ??= performance.now();
+            run.error ??= context.signal.reason ?? new Error('channel_collection_cancelled');
+            run.abort.abort(run.error);
+            if (run.thread) run.thread.postMessage({ type: 'cancel', runId: run.id });
+            else finish(run, run.error);
+          },
+        };
+        active.set(run.id, run);
+        context.signal.addEventListener('abort', run.cancel, { once: true });
+        report(run, {});
+        // Registration precedes every potentially failing or waiting startup step.
+        void (async () => {
+          if (terminating) await terminating;
+          if (!active.has(run.id) || run.abort.signal.aborted) return;
+          run.thread = thread ??= spawn();
+          run.thread.postMessage({ type: 'run', runId: run.id, input: input() });
+        })().catch((error) => finish(run, error));
+      };
+      if (active.size < maxConcurrency) {
+        launch();
+        return;
+      }
+      const onAbort = () => {
+        const index = pendingQueue.indexOf(queued);
+        if (index !== -1) pendingQueue.splice(index, 1);
+        reject(context.signal.reason ?? new Error('channel_collection_cancelled'));
+      };
+      const queued: QueuedDispatch = {
+        launch() {
+          context.signal.removeEventListener('abort', onAbort);
+          launch();
         },
-        cancel() {
-          run.accepting = false;
-          run.cancelledAt ??= performance.now();
-          run.error ??= context.signal.reason ?? new Error('channel_collection_cancelled');
-          run.abort.abort(run.error);
-          if (run.thread) run.thread.postMessage({ type: 'cancel', runId: run.id });
-          else finish(run, run.error);
+        cancel(error) {
+          context.signal.removeEventListener('abort', onAbort);
+          reject(error);
         },
       };
-      active.set(run.id, run);
-      context.signal.addEventListener('abort', run.cancel, { once: true });
-      report(run, {});
-      // Registration precedes every potentially failing or waiting startup step.
-      void (async () => {
-        if (terminating) await terminating;
-        if (!active.has(run.id) || run.abort.signal.aborted) return;
-        run.thread = thread ??= spawn();
-        run.thread.postMessage({ type: 'run', runId: run.id, input: input() });
-      })().catch((error) => finish(run, error));
+      context.signal.addEventListener('abort', onAbort, { once: true });
+      pendingQueue.push(queued);
     });
   }
-  function arm() {
-    clearTimeout(timer);
-    if (closed || !schedule || scheduleContext!.signal.aborted) return;
-    timer = setTimeout(
+  function arm(entry: GroupSchedule) {
+    clearTimeout(entry.timer);
+    if (closed || schedules.get(entry.groupId) !== entry || entry.context.signal.aborted) return;
+    entry.timer = setTimeout(
       () => {
-        void worker.sync().catch(() => {});
+        void syncGroup(entry).catch(() => {});
       },
-      Math.max(0, nextDueAt - performance.now()),
+      Math.max(0, entry.nextDueAt - performance.now()),
     );
-    timer.unref();
+    entry.timer.unref();
+  }
+  function syncGroup(entry: GroupSchedule): Promise<void> {
+    if (entry.poll) return entry.poll;
+    if (closed || schedules.get(entry.groupId) !== entry || entry.context.signal.aborted)
+      return Promise.reject(new ChannelError('not_connected'));
+    clearTimeout(entry.timer);
+    let startedAt = performance.now();
+    entry.poll = dispatch(
+      entry.schedule.input,
+      entry.context,
+      'poll',
+      entry.timeoutMs,
+      () => entry.lastSuccessAt,
+      (at) => {
+        startedAt = at;
+      },
+      (endedAt) => {
+        entry.lastSuccessAt = endedAt;
+      },
+    ).finally(() => {
+      entry.poll = undefined;
+      if (!closed && schedules.get(entry.groupId) === entry && !entry.context.signal.aborted) {
+        const interval = resolveIntervalMs(entry.schedule.intervalMs);
+        entry.nextDueAt =
+          entry.schedule.timing === 'from-start'
+            ? startedAt + interval
+            : performance.now() + interval;
+        arm(entry);
+      }
+    });
+    return entry.poll;
   }
   const watchdog = setInterval(() => {
     const now = performance.now();
@@ -335,9 +439,9 @@ export function createChannelWorker(options: {
           report(run, { state: 'cancel_stuck' });
           void terminate(run.error).catch(() => {});
         }
-      } else if (now - run.startedAt >= timeoutMs || now - run.lastProgressAt >= 90_000) {
+      } else if (now - run.startedAt >= run.timeoutMs || now - run.lastProgressAt >= 90_000) {
         const error =
-          now - run.startedAt >= timeoutMs ? 'deadline_exceeded' : 'no_progress_timeout';
+          now - run.startedAt >= run.timeoutMs ? 'deadline_exceeded' : 'no_progress_timeout';
         report(run, {
           state: 'stalled',
           error,
@@ -352,46 +456,62 @@ export function createChannelWorker(options: {
         run.cancel();
       }
     }
-    if (!poll && schedule && !scheduleContext!.signal.aborted && now >= nextDueAt)
-      void worker.sync().catch(() => {});
+    for (const entry of schedules.values()) {
+      if (!entry.poll && !entry.context.signal.aborted && now >= entry.nextDueAt)
+        void syncGroup(entry).catch(() => {});
+    }
   }, 1000);
   watchdog.unref();
-  const stop = () => {
-    void worker.close().catch(() => {});
-  };
   const worker: ChannelWorker = {
     start(value, context) {
-      if (schedule || closed || !Number.isFinite(value.intervalMs) || value.intervalMs <= 0)
+      if (closed || schedules.has(context.groupId))
         throw new Error('invalid_channel_worker_schedule');
+      const groupTimeoutMs = value.timeoutMs ?? defaultTimeoutMs;
+      if (!(groupTimeoutMs > 0)) throw new Error('invalid_channel_worker_timeout');
+      resolveIntervalMs(value.intervalMs);
       context.signal.throwIfAborted();
-      schedule = value;
-      scheduleContext = context;
-      context.signal.addEventListener('abort', stop, { once: true });
-      nextDueAt = performance.now();
-      arm();
+      const entry: GroupSchedule = {
+        groupId: context.groupId,
+        schedule: value,
+        timeoutMs: groupTimeoutMs,
+        context,
+        poll: undefined,
+        nextDueAt: performance.now(),
+        timer: undefined,
+        lastSuccessAt: undefined,
+        stop() {
+          clearTimeout(entry.timer);
+          schedules.delete(entry.groupId);
+          if (schedules.size === 0) void worker.close().catch(() => {});
+        },
+      };
+      context.signal.addEventListener('abort', entry.stop, { once: true });
+      schedules.set(context.groupId, entry);
+      arm(entry);
     },
-    sync() {
-      if (poll) return poll;
-      if (!schedule || !scheduleContext) return Promise.reject(new ChannelError('not_connected'));
-      clearTimeout(timer);
-      const startedAt = performance.now();
-      poll = dispatch(schedule.input, scheduleContext, 'poll').finally(() => {
-        poll = undefined;
-        nextDueAt =
-          schedule!.timing === 'from-start'
-            ? startedAt + schedule!.intervalMs
-            : performance.now() + schedule!.intervalMs;
-        arm();
-      });
-      return poll;
+    sync(groupId?: string) {
+      if (groupId !== undefined) {
+        const entry = schedules.get(groupId);
+        if (!entry) return Promise.reject(new ChannelError('not_connected'));
+        return syncGroup(entry);
+      }
+      if (schedules.size === 0) return Promise.reject(new ChannelError('not_connected'));
+      if (schedules.size === 1) return syncGroup(schedules.values().next().value!);
+      return Promise.all([...schedules.values()].map((entry) => syncGroup(entry))).then(() => {});
     },
     run: (input, context) => dispatch(() => input, context, 'background'),
     terminate,
     async close() {
       closed = true;
-      clearTimeout(timer);
       clearInterval(watchdog);
-      scheduleContext?.signal.removeEventListener('abort', stop);
+      for (const entry of schedules.values()) {
+        clearTimeout(entry.timer);
+        entry.context.signal.removeEventListener('abort', entry.stop);
+      }
+      schedules.clear();
+      for (const queued of pendingQueue.splice(0)) {
+        queued.cancel(new ChannelError('not_connected'));
+      }
       for (const run of active.values()) run.cancel();
       await terminate(new ChannelError('not_connected'));
       for (const run of active.values()) settle(run, new ChannelError('not_connected'));

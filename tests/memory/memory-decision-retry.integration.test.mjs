@@ -71,3 +71,38 @@ test('memory failure retries only the memory phase with frozen routing', async (
   assert.equal(admitted, 1);
   assert.equal(second.delivery, undefined);
 });
+
+test('events with memory_policy=skip route normally without running memory worthiness decisions', async (t) => {
+  const s = await storage(t);
+  let routingCalls = 0,
+    memoryCalls = 0;
+  const decision = createEventDecisionService({
+    supportsMemoryQuestion: true,
+    evaluate: async (c) => {
+      assert.equal(c.memoryQuestions?.length ?? 0, 0);
+      assert.doesNotMatch(c.state, /memory_policy/);
+      routingCalls++;
+      return Object.fromEntries(c.questions.map(({ id }) => [id, 'record']));
+    },
+  });
+  const service = createEventService({
+    storage: s,
+    snapshot: async () => snapshot,
+    decision,
+    memoryProfile: async () => {
+      memoryCalls++;
+      return 'USER_PROFILE_REFERENCE';
+    },
+  });
+  const r = await service.ingest(context, {
+    ...fixture.events[0].event,
+    request_id: 'routine-snapshot',
+    memory_policy: 'skip',
+  });
+  await service.processPending(context);
+  const record = await service.get(context, r.eventId);
+  assert.equal(record.evaluation.status, 'decided');
+  assert.equal(record.memoryDecision, undefined);
+  assert.ok(routingCalls >= 1);
+  assert.equal(memoryCalls, 0);
+});

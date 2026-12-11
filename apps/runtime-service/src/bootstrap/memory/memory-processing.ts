@@ -62,6 +62,7 @@ type PendingMemoryEvent = Pick<EventRecord, 'eventId' | 'received'> & {
 };
 
 function eventAdmittedToMemory(record: EventRecord) {
+  if (record.received.event.memory_policy === 'skip') return false;
   return (
     record.evaluation?.status === 'decided' &&
     (record.memoryDecision?.tag === 'record' ||

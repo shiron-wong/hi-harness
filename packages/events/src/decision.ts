@@ -56,6 +56,7 @@ export function createEventDecisionService(
               events
                 .filter(
                   ({ event }) =>
+                    event.memory_policy !== 'skip' &&
                     (event.target || lastGroup) &&
                     !decided.some(
                       (entry) =>

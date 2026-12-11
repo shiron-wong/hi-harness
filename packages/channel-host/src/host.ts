@@ -1384,6 +1384,24 @@ export function createChannelHost(deps: ChannelHostDependencies): ChannelHost {
                 { stream: 'events' },
               );
             },
+            async deleteCheckpoint(connectionId, groupId, runSignal) {
+              if (connectionId !== id) throw new ChannelError('invalid_input');
+              if (groupId !== undefined && !/^[a-zA-Z0-9_-]{1,100}$/.test(groupId))
+                throw new ChannelError('invalid_input');
+              const writeSignal = runSignal ? AbortSignal.any([signal, runSignal]) : signal;
+              writeSignal.throwIfAborted();
+              await deps.storage.transaction(
+                context,
+                async (tx) => {
+                  writeSignal.throwIfAborted();
+                  const recordId =
+                    groupId === undefined ? checkpointId : groupKey(context, id, groupId);
+                  await tx.delete('channel_checkpoints', recordId);
+                  writeSignal.throwIfAborted();
+                },
+                { stream: 'events' },
+              );
+            },
           });
           const activeEntry: Active = { ...entry, adapter };
           entry = activeEntry;

@@ -49,6 +49,8 @@ export const EventSchema = z.strictObject({
   context: z.json().optional(),
   /** Optional source-authored Decision view. Stored body/context remain the Runtime source. */
   decision_preview: z.strictObject({ body: z.json(), context: z.json().optional() }).optional(),
+  /** Optional memory-extraction policy; `'skip'` excludes routine state snapshots from long-term memory generation while keeping normal routing. */
+  memory_policy: z.enum(['default', 'skip']).optional(),
 });
 
 export const ReceivedEventSchema = z.strictObject({

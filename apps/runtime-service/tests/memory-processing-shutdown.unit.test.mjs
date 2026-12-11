@@ -120,6 +120,65 @@ test('memoryProcessing.close() aborts in-flight model generation and keeps queue
   assert.ok(remaining, 'expected aborted event to remain in memory-event-queue for retry');
 });
 
+test('memoryProcessing skips enqueueing and draining events marked with memory_policy=skip', async () => {
+  const storage = createInMemoryStorage();
+  const eventTime = '2026-01-01T00:00:00.000Z';
+  const skippedRecord = {
+    eventId: 'evt-skip-snapshot',
+    received: {
+      receive_timestamp: eventTime,
+      event: {
+        request_id: 'snapshot:1',
+        timestamp: eventTime,
+        client: { os: 'service', app: 'channel.approvals', detail: {} },
+        body: 'Hourly routine approval snapshot',
+        memory_policy: 'skip',
+      },
+    },
+    evaluation: {
+      status: 'decided',
+      decisions: [{ tag: 'do' }],
+    },
+  };
+  let generated = 0;
+  const processing = createMemoryProcessing({
+    storage,
+    model: {
+      model: 'test-model',
+      contextWindow: 128_000,
+      generate: async () => {
+        generated++;
+        return { output: { memories: [], supersede: [], conflicts: [], promote: [] } };
+      },
+    },
+    conversations: {
+      changes: async () => ({ cursor: 'c1', changes: [], hasMore: false }),
+      history: async () => ({ items: [] }),
+      syncCursor: async () => 'c1',
+      list: async () => [],
+      get: async () => {
+        throw new Error('unexpected_conversation_get');
+      },
+    },
+  });
+
+  await storage.transaction(context, async (tx) => {
+    await tx.put('events', {
+      id: skippedRecord.eventId,
+      expectedRevision: null,
+      value: skippedRecord,
+    });
+    await processing.enqueueEvent(tx, skippedRecord);
+  });
+
+  const queued = await storage.transaction(context, (tx) =>
+    tx.get('memory-event-queue', skippedRecord.eventId),
+  );
+  assert.equal(queued, null);
+  assert.equal(generated, 0);
+  await processing.close();
+});
+
 test('MemoryService.generate propagates AbortSignal to candidate adjudication and skips batch commit', async () => {
   const storage = createInMemoryStorage();
   const controller = new AbortController();

@@ -7,7 +7,11 @@ export type * from './authorization.js';
 export * from './channel-deployment.js';
 export { boundedDecisionRequest, createDecisionHttpClient } from './decision-http.js';
 export { createChannelWorker, serveChannelWorker } from './channel-worker.js';
-export type { ChannelWorker, ChannelWorkerContext } from './channel-worker.js';
+export type {
+  ChannelWorker,
+  ChannelWorkerContext,
+  ChannelWorkerSchedule,
+} from './channel-worker.js';
 export { createDecisionProviderCatalog, decisionHttpFields } from './decision-config.js';
 export { createPluginRegistry } from './registry.js';
 export type { PluginRegistry, PluginCatalogEntry } from './registry.js';

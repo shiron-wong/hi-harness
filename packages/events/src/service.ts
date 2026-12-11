@@ -364,19 +364,20 @@ export function createEventService(rawDeps: EventDependencies): EventService {
         return undefined;
       }
     };
+    const eventMemoryEnabled = memoryEnabled && record.received.event.memory_policy !== 'skip';
     let evaluation = queued.memoryOnly
       ? { status: 'decided' as const, batch: frozen!.value.result! }
       : await deps.decision!.decide(
           input,
           context,
           recordRequest,
-          memoryEnabled && !previousActionable ? loadMemoryProfile : undefined,
+          eventMemoryEnabled && !previousActionable ? loadMemoryProfile : undefined,
         );
     let result = evaluation.status === 'decided' ? evaluation.batch : null;
     let memoryFailed = false;
     if (
       result &&
-      memoryEnabled &&
+      eventMemoryEnabled &&
       !result.memory_decisions?.length &&
       !previousActionable &&
       !result.events.some(

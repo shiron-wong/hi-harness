@@ -109,7 +109,7 @@ export async function compileDecisionContext(
 }
 
 function eventMaterial({ event, ...received }: DecisionInput['events'][number], index: number) {
-  const { decision_preview, ...original } = event;
+  const { decision_preview, memory_policy: _memoryPolicy, ...original } = event;
   const { body, context, ...metadata } = { ...original, ...decision_preview };
   const path = `events[${index}].event`;
   return [
@@ -188,7 +188,13 @@ export async function compileMemoryDecisionContext(
   );
   const state = input.events
     .flatMap(({ event, ...received }, index) => {
-      const { body, context, decision_preview: _preview, ...metadata } = event;
+      const {
+        body,
+        context,
+        decision_preview: _preview,
+        memory_policy: _memoryPolicy,
+        ...metadata
+      } = event;
       const path = `events[${index}].event`;
       return [
         section(path, { ...received, ...metadata }),
